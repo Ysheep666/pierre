@@ -1,6 +1,7 @@
 import type { FileContents, FileDiffMetadata } from '../../types.js';
 import { parseDiffFromFile } from '../../utils/parseDiffFromFile.js';
 import { processFile } from '../../utils/parsePatchFiles.js';
+import { applyReviewDiffCommentThreadGroupsToItems } from './commentThreads.js';
 import { resolveReviewDiffLabels } from './labels.js';
 import type {
   CreateReviewDiffItemsOptions,
@@ -13,19 +14,20 @@ import type {
   ReviewDiffVirtualFile,
 } from './types.js';
 
-export function createReviewDiffItems({
+export function createReviewDiffItems<TCommentMetadata = unknown>({
   files,
   notices = [],
   collapsed = false,
   labels: unresolvedLabels,
-}: CreateReviewDiffItemsOptions): ReviewDiffItem[] {
+  commentThreads,
+}: CreateReviewDiffItemsOptions<TCommentMetadata>): ReviewDiffItem<TCommentMetadata>[] {
   const labels = resolveReviewDiffLabels(unresolvedLabels);
-  const items: ReviewDiffItem[] = [];
+  const items: ReviewDiffItem<TCommentMetadata>[] = [];
   const itemIds = new Set(files.map((file) => file.id));
 
   for (let index = 0; index < notices.length; index++) {
     const notice = notices[index] ?? '';
-    const noticeItem = createNoticeItem(
+    const noticeItem = createNoticeItem<TCommentMetadata>(
       index,
       notice,
       collapsed,
@@ -40,16 +42,18 @@ export function createReviewDiffItems({
     items.push(createFileItem(file, collapsed, labels));
   }
 
-  return items;
+  return commentThreads === undefined
+    ? items
+    : applyReviewDiffCommentThreadGroupsToItems(items, files, commentThreads);
 }
 
-function createNoticeItem(
+function createNoticeItem<TCommentMetadata>(
   index: number,
   notice: string,
   collapsed: boolean,
   labels: ResolvedReviewDiffLabels,
   itemIds: ReadonlySet<string>
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   return {
     id: createNoticeId(index, itemIds),
     type: 'file',
@@ -78,27 +82,27 @@ function createNoticeId(index: number, itemIds: ReadonlySet<string>): string {
   return `${baseId}:${suffix}`;
 }
 
-function createFileItem(
+function createFileItem<TCommentMetadata>(
   file: ReviewDiffFile,
   collapsed: boolean,
   labels: ResolvedReviewDiffLabels
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   switch (file.kind) {
     case 'text':
       return createTextItem(file, collapsed);
     case 'virtual':
       return createVirtualItem(file, collapsed, labels);
     case 'state':
-      return createStateItem(file, collapsed, labels);
+      return createStateItem<TCommentMetadata>(file, collapsed, labels);
     case 'conflict':
       return createConflictItem(file, collapsed);
   }
 }
 
-function createTextItem(
+function createTextItem<TCommentMetadata>(
   file: ReviewDiffTextFile,
   collapsed: boolean
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   const oldFile = createFileContents(
     file.oldPath ?? file.path,
     file.oldText,
@@ -109,7 +113,6 @@ function createTextItem(
     file.newText,
     fingerprintString(file.id, 'new', file.path, file.newText)
   );
-
   return {
     id: file.id,
     type: 'diff',
@@ -127,11 +130,11 @@ function createTextItem(
   };
 }
 
-function createVirtualItem(
+function createVirtualItem<TCommentMetadata>(
   file: ReviewDiffVirtualFile,
   collapsed: boolean,
   labels: ResolvedReviewDiffLabels
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   const fileDiff = processFile(file.patch, { cacheKey: file.id });
   const version = fingerprint(
     file.kind,
@@ -143,7 +146,7 @@ function createVirtualItem(
   );
 
   if (fileDiff == null) {
-    return createMessageItem(
+    return createMessageItem<TCommentMetadata>(
       file.id,
       file.path,
       `${labels.readError}\n\nUnable to render partial diff for ${file.path}.`,
@@ -161,11 +164,11 @@ function createVirtualItem(
   };
 }
 
-function createStateItem(
+function createStateItem<TCommentMetadata>(
   file: ReviewDiffStateFile,
   collapsed: boolean,
   labels: ResolvedReviewDiffLabels
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   const title = getStateTitle(file, labels);
   const fileDiff = createStateFileDiff(file, title);
 
@@ -188,10 +191,10 @@ function createStateItem(
   };
 }
 
-function createConflictItem(
+function createConflictItem<TCommentMetadata>(
   file: ReviewDiffConflictFile,
   collapsed: boolean
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   const oldText = file.oursText ?? file.baseText ?? '';
   const oldFile = createFileContents(
     file.oldPath ?? file.path,
@@ -208,7 +211,6 @@ function createConflictItem(
     file.worktreeText,
     fingerprintString(file.id, 'conflict-new', file.path, file.worktreeText)
   );
-
   return {
     id: file.id,
     type: 'diff',
@@ -226,13 +228,13 @@ function createConflictItem(
   };
 }
 
-function createMessageItem(
+function createMessageItem<TCommentMetadata>(
   id: string,
   path: string,
   contents: string,
   version: number,
   collapsed: boolean
-): ReviewDiffItem {
+): ReviewDiffItem<TCommentMetadata> {
   return {
     id,
     type: 'file',

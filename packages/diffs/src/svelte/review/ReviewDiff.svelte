@@ -1,8 +1,18 @@
-<script lang="ts">
+<script lang="ts" generics="TCommentMetadata = unknown">
   import { onMount } from 'svelte';
 
   import { CodeView, type CodeViewOptions } from '../../components/CodeView.js';
-  import type { CodeViewItem } from '../../types.js';
+  import { createGutterUtilityButtonElement } from '../../utils/createGutterUtilityElement.js';
+  import type {
+    CodeViewItem,
+    DiffLineAnnotation,
+    LineAnnotation,
+    SelectedLineRange,
+  } from '../../types.js';
+  import {
+    applyReviewDiffCommentThreadGroupsToItems,
+    isReviewDiffCommentableFile,
+  } from './commentThreads.js';
   import { createReviewDiffItems } from './fileItems.js';
   import { resolveReviewDiffLabels } from './labels.js';
   import {
@@ -15,6 +25,8 @@
   } from './syncReviewDiffItems.js';
   import type {
     ResolvedReviewDiffLabels,
+    ReviewDiffCommentAnnotationMetadata,
+    ReviewDiffCommentTarget,
     ReviewDiffFile,
     ReviewDiffProps,
     ReviewDiffStateFile,
@@ -28,6 +40,9 @@
 
   const MAX_SYNC_UPDATES = 80;
 
+  type ReviewDiffCommentMetadata =
+    ReviewDiffCommentAnnotationMetadata<TCommentMetadata>;
+
   let {
     files,
     notices = [],
@@ -38,12 +53,17 @@
     onHydrationRequested,
     class: className = '',
     codeViewOptions,
-  }: ReviewDiffProps = $props();
+    commentThreads,
+    renderCommentThread,
+    onCommentThreadAddRequested,
+  }: ReviewDiffProps<TCommentMetadata> = $props();
 
   let host = $state<HTMLDivElement | undefined>(undefined);
-  let viewer = $state<CodeView<undefined> | undefined>(undefined);
+  let viewer = $state<CodeView<ReviewDiffCommentMetadata> | undefined>(
+    undefined
+  );
   let hydratedFilesById = $state(new Map<string, ReviewDiffTextFile>());
-  let loadedItems = new Map<string, CodeViewItem<undefined>>();
+  let loadedItems = new Map<string, CodeViewItem<ReviewDiffCommentMetadata>>();
 
   const resolvedLabels: ResolvedReviewDiffLabels = $derived(
     resolveReviewDiffLabels(labels)
@@ -57,13 +77,25 @@
       return hydrated?.patch === file.patch ? hydrated : file;
     })
   );
-  const items: CodeViewItem<undefined>[] = $derived(
-    createReviewDiffItems({
+  const resolvedCommentThreads = $derived(commentThreads ?? []);
+  const renderedCommentThreads = $derived(
+    renderCommentThread == null ? [] : resolvedCommentThreads
+  );
+  const baseItems: CodeViewItem<ReviewDiffCommentMetadata>[] = $derived(
+    createReviewDiffItems<TCommentMetadata>({
       files: resolvedFiles,
       notices,
       collapsed,
       labels: resolvedLabels,
     })
+  );
+  const items: CodeViewItem<ReviewDiffCommentMetadata>[] = $derived(
+    applyReviewDiffCommentThreadGroupsToItems(
+      baseItems,
+      resolvedFiles,
+      renderedCommentThreads,
+      renderCommentThread
+    )
   );
   const fileById: Map<string, ReviewDiffFile> = $derived(
     new Map(resolvedFiles.map((file) => [file.id, file]))
@@ -71,8 +103,15 @@
   const classValue = $derived(
     className.length > 0 ? `${REVIEW_DIFF_CLASS} ${className}` : REVIEW_DIFF_CLASS
   );
+  const renderCommentAnnotation = $derived(
+    renderCommentThread == null
+      ? undefined
+      : createRenderCommentAnnotation(renderCommentThread)
+  );
 
-  type ReviewDiffItemContext = { item: CodeViewItem<undefined> };
+  type ReviewDiffItemContext = {
+    item: CodeViewItem<ReviewDiffCommentMetadata>;
+  };
 
   onMount(() => {
     if (host == null) {
@@ -80,7 +119,7 @@
     }
 
     const workerPool = acquireReviewWorkerPool();
-    const nextViewer = new CodeView<undefined>(
+    const nextViewer = new CodeView<ReviewDiffCommentMetadata>(
       createCodeViewOptions(),
       workerPool
     );
@@ -133,11 +172,20 @@
     }
 
     const textFile = createHydratedTextFile(file, patch, oldText, newText);
-    const [item] = createReviewDiffItems({
+    const [baseItem] = createReviewDiffItems<TCommentMetadata>({
       files: [textFile],
       collapsed: loadedItems.get(fileId)?.collapsed ?? collapsed,
       labels: resolvedLabels,
     });
+    const [item] =
+      baseItem == null
+        ? []
+        : applyReviewDiffCommentThreadGroupsToItems(
+            [baseItem],
+            [textFile],
+            renderedCommentThreads,
+            renderCommentThread
+          );
 
     if (item == null) {
       return;
@@ -161,7 +209,7 @@
     viewer.render(true);
   }
 
-  function createCodeViewOptions(): CodeViewOptions<undefined> {
+  function createCodeViewOptions(): CodeViewOptions<ReviewDiffCommentMetadata> {
     return {
       ...codeViewOptions,
       unsafeCSS: mergeUnsafeCSS(
@@ -176,9 +224,95 @@
       onPostRender: handlePostRender,
       renderHeaderPrefix,
       renderHeaderMetadata,
+      renderAnnotation: renderCommentAnnotation ?? codeViewOptions?.renderAnnotation,
+      renderGutterUtility:
+        onCommentThreadAddRequested == null
+          ? codeViewOptions?.renderGutterUtility
+          : renderCommentGutterUtility,
+      enableGutterUtility:
+        onCommentThreadAddRequested == null
+          ? codeViewOptions?.enableGutterUtility
+          : true,
+      onGutterUtilityClick:
+        onCommentThreadAddRequested == null
+          ? codeViewOptions?.onGutterUtilityClick
+          : handleCommentThreadAddRequested,
     };
   }
-  function applyItems(nextItems: readonly CodeViewItem<undefined>[]): void {
+
+  // Converts controlled comment annotations into user-provided DOM content.
+  function createRenderCommentAnnotation(
+    renderThread: NonNullable<
+      ReviewDiffProps<TCommentMetadata>['renderCommentThread']
+    >
+  ): CodeViewOptions<ReviewDiffCommentMetadata>['renderAnnotation'] {
+    return (
+      annotation:
+        | DiffLineAnnotation<ReviewDiffCommentMetadata>
+        | LineAnnotation<ReviewDiffCommentMetadata>
+    ) => {
+      if (!('side' in annotation)) {
+        return undefined;
+      }
+
+      return renderThread(annotation.metadata.thread, {
+        file: annotation.metadata.file,
+        target: annotation.metadata.target,
+        thread: annotation.metadata.thread,
+      });
+    };
+  }
+
+  // Renders ReviewDiff's built-in add-comment button only for line-commentable items.
+  function renderCommentGutterUtility(
+    _getHoveredLine: () => unknown,
+    context: ReviewDiffItemContext
+  ): HTMLElement | undefined {
+    const item = context.item;
+    if (item.type !== 'diff') {
+      return undefined;
+    }
+
+    const file = fileById.get(item.id);
+    if (file == null || !isReviewDiffCommentableFile(file)) {
+      return undefined;
+    }
+
+    return createGutterUtilityButtonElement();
+  }
+
+  // Normalizes CodeView gutter selections into ReviewDiff comment targets.
+  function handleCommentThreadAddRequested(
+    range: SelectedLineRange,
+    context?: ReviewDiffItemContext
+  ): void {
+    const item = context?.item;
+    if (item == null) {
+      return;
+    }
+
+    const file = fileById.get(item.id);
+    if (file == null || !isReviewDiffCommentableFile(file)) {
+      return;
+    }
+
+    const side = range.endSide ?? range.side;
+    if (side == null) {
+      return;
+    }
+
+    const target: ReviewDiffCommentTarget = {
+      fileId: file.id,
+      side,
+      lineNumber: range.end,
+    };
+
+    onCommentThreadAddRequested?.(target, { file, target });
+  }
+
+  function applyItems(
+    nextItems: readonly CodeViewItem<ReviewDiffCommentMetadata>[]
+  ): void {
     if (viewer == null) {
       return;
     }
@@ -368,8 +502,8 @@
   }
 
   function createLoadedItemMap(
-    nextItems: readonly CodeViewItem<undefined>[]
-  ): Map<string, CodeViewItem<undefined>> {
+    nextItems: readonly CodeViewItem<ReviewDiffCommentMetadata>[]
+  ): Map<string, CodeViewItem<ReviewDiffCommentMetadata>> {
     return new Map(nextItems.map((item) => [item.id, item]));
   }
 

@@ -1,4 +1,4 @@
-import type { Component } from 'svelte';
+import type { Component, ComponentInternals } from 'svelte';
 
 import type { WorkerInitializationRenderOptions } from '../../worker/types.js';
 import type { WorkerPoolManager } from '../../worker/WorkerPoolManager.js';
@@ -13,9 +13,9 @@ import type {
 
 export type * from './types.js';
 
-export declare function createReviewDiffItems(
-  options: CreateReviewDiffItemsOptions
-): ReviewDiffItem[];
+export declare function createReviewDiffItems<TCommentMetadata = unknown>(
+  options: CreateReviewDiffItemsOptions<TCommentMetadata>
+): ReviewDiffItem<TCommentMetadata>[];
 
 export declare function resolveReviewDiffLabels(
   labels?: ReviewDiffLabels | null
@@ -31,6 +31,28 @@ export declare function acquireReviewWorkerPool(
 
 export declare function releaseReviewWorkerPool(): void;
 
-declare const ReviewDiff: Component<ReviewDiffProps, ReviewDiffHandle>;
+export type TypedReviewDiffComponent<TCommentMetadata = unknown> = Component<
+  ReviewDiffProps<TCommentMetadata>,
+  ReviewDiffHandle
+>;
+
+export declare function createTypedReviewDiff<
+  TCommentMetadata = unknown,
+>(): TypedReviewDiffComponent<TCommentMetadata>;
+
+export interface ReviewDiffComponent {
+  <TCommentMetadata = unknown>(
+    this: void,
+    internals: ComponentInternals,
+    props: ReviewDiffProps<TCommentMetadata>
+  ): ReturnType<Component<ReviewDiffProps<TCommentMetadata>, ReviewDiffHandle>>;
+  element?: Component<ReviewDiffProps<unknown>, ReviewDiffHandle>['element'];
+  z_$$bindings?: Component<
+    ReviewDiffProps<unknown>,
+    ReviewDiffHandle
+  >['z_$$bindings'];
+}
+
+declare const ReviewDiff: ReviewDiffComponent;
 
 export default ReviewDiff;
